@@ -1,0 +1,523 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Sample resources for the AWS Glue Data Catalog lineage blog post: an S3 bucket, IAM roles, three Data Catalog
+  databases, four AWS Glue 6.1 jobs, and the AWS Step Functions state machine retail-lineage-walkthrough. Start the
+  state machine after the stack is created. It runs the pipeline, trains demand-forecast-v11,
+  applies the edit to curate-inventory, reruns the pipeline, and trains demand-forecast-v12.
+
+Parameters:
+  GlueVersion:
+    Type: String
+    Default: '6.1'
+    Description: AWS Glue version for the jobs. Lineage capture needs 6.1 or later.
+
+
+Mappings:
+  # AWS-owned Amazon ECR registries that host the SageMaker AI built-in XGBoost image (sagemaker-xgboost:1.7-1).
+  # These are AWS service accounts, not your account. They are the values that the SageMaker Python SDK returns for
+  # image_uris.retrieve("xgboost", region, "1.7-1"):
+  # https://docs.aws.amazon.com/sagemaker/latest/dg/xgboost-how-to-use.html
+  # https://github.com/aws/sagemaker-python-sdk/blob/master/sagemaker-core/src/sagemaker/core/image_uri_config/xgboost.json
+  XGBoostImageRegistry:
+    us-east-1: {Account: '683313688378'}
+    us-west-2: {Account: '246618743249'}
+    eu-west-1: {Account: '141502667606'}
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub retail-lineage-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailGlueLineageRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: glue.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: retail-lineage-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+              - Effect: Allow
+                Action: [glue:PostLineageEvent]
+                Resource: '*'
+
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailSageMakerRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sagemaker.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: retail-sagemaker
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:GetDownloadUrlForLayer, ecr:BatchGetImage]
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*'
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricData]
+                Resource: '*'
+
+  RawDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: retail_raw, LocationUri: !Sub 's3://${DataBucket}/retail_raw/'}
+  CuratedDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: retail_curated, LocationUri: !Sub 's3://${DataBucket}/retail_curated/'}
+  MlDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: retail_ml, LocationUri: !Sub 's3://${DataBucket}/retail_ml/'}
+
+  SeedJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: retail-seed
+      Description: Generates the sample raw tables retail_raw.orders, inventory, and promotions.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': seed
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+  CurateOrdersJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: curate-orders
+      Description: Joins orders and promotions into retail_curated.orders_curated.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': curate_orders
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+  CurateInventoryJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: curate-inventory
+      Description: Computes available_qty into retail_curated.inventory_curated. --inv_version edited simulates the change in the post.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': curate_inventory
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+        '--inv_version': original
+  BuildFeaturesJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: build-demand-features
+      Description: Joins the curated tables into the feature table retail_ml.demand_features.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': build_features
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+
+  ContextIngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailContextIngestionRole-${AWS::Region}
+      Description: AWS Glue assumes this role to send the Data Catalog metadata to the AWS Context agent context.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGlueToAssumeRole
+            Effect: Allow
+            Principal: {Service: glue.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnLike:
+                'aws:SourceArn':
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog/*'
+      Policies:
+        - PolicyName: send-catalog-metadata-to-context
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: IngestFromGlueDataCatalog
+                Effect: Allow
+                Action: context:IngestAgentContext
+                Resource: '*'
+                Condition:
+                  ArnLike:
+                    'context:SourceArn':
+                      - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                      - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog/*'
+                  StringEquals: {'aws:ResourceAccount': '${aws:PrincipalAccount}'}
+              - Sid: SendGlueMetadata
+                Effect: Allow
+                Action: glue:SendMetadata
+                Resource: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+
+  JobScriptWriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: write-job-script
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${DataBucket.Arn}/scripts/*'
+
+  JobScriptWriter:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Writes the AWS Glue job script to the bucket when the stack is created and removes it when the stack is deleted.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt JobScriptWriterRole.Arn
+      Code:
+        ZipFile: |
+          import json, urllib.request, boto3
+          s3 = boto3.client("s3")
+          def send(event, context, status, reason=""):
+              body = json.dumps({"Status": status, "Reason": reason or f"See CloudWatch Logs: {context.log_stream_name}",
+                                 "PhysicalResourceId": event.get("PhysicalResourceId") or "job-script",
+                                 "StackId": event["StackId"], "RequestId": event["RequestId"],
+                                 "LogicalResourceId": event["LogicalResourceId"], "Data": {}}).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req, timeout=30)
+          def handler(event, context):
+              status, reason = "SUCCESS", ""
+              props = event.get("ResourceProperties", {})
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      s3.put_object(Bucket=props["Bucket"], Key=props["Key"], Body=props["Script"].encode("utf-8"))
+                  elif event["RequestType"] == "Delete":
+                      s3.delete_object(Bucket=props["Bucket"], Key=props["Key"])
+              except Exception as e:
+                  print(e)
+                  if event["RequestType"] != "Delete":
+                      status, reason = "FAILED", str(e)[:250]
+              send(event, context, status, reason)
+
+  JobScript:
+    Type: Custom::JobScript
+    Properties:
+      ServiceToken: !GetAtt JobScriptWriter.Arn
+      Bucket: !Ref DataBucket
+      Key: scripts/retail_job.py
+      Script: __RETAIL_JOB_SCRIPT__
+
+  ContextSetupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: set-up-aws-context
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [context:CreateConnection, context:GetConnection, context:DeleteConnection, context:PassConnection,
+                         context:CreateAgentContext, context:GetAgentContext, context:DeleteAgentContext, context:GetOntology]
+                Resource: '*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt ContextIngestionRole.Arn
+                Condition: {StringEquals: {'iam:PassedToService': glue.amazonaws.com}}
+              - Effect: Allow
+                Action: [glue:GetCatalog, glue:GetDatabase, glue:GetDatabases,
+                         glue:GetDataCatalogExportConfiguration, glue:PutDataCatalogExportConfiguration]
+                Resource: '*'
+              - Effect: Allow
+                Action: 's3tables:*'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/aws-catalog'
+                  - !Sub 'arn:${AWS::Partition}:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/aws-catalog/*'
+
+  ContextSetup:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: >
+        Turns on the lineage export and creates the AWS Context connection and agent context for the retail databases.
+        Installs the current boto3 at run time because the one in the Lambda runtime predates AWS Context.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 900
+      MemorySize: 1024
+      Role: !GetAtt ContextSetupRole.Arn
+      Code:
+        ZipFile: __CONTEXT_SETUP_CODE__
+
+  AgentContext:
+    Type: Custom::AgentContext
+    Properties:
+      ServiceToken: !GetAtt ContextSetup.Arn
+      Name: retail-lineage
+      Description: Retail demand forecasting data, its AWS Glue Data Catalog metadata, and its data lineage.
+      Databases: [!Ref RawDatabase, !Ref CuratedDatabase, !Ref MlDatabase]
+      CatalogArn: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+      IngestionRoleArn: !GetAtt ContextIngestionRole.Arn
+      OntologyArn: !Sub 'arn:${AWS::Partition}:context:${AWS::Region}::ontology/data'
+
+  WalkthroughRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailLineageWalkthroughRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: retail-lineage-walkthrough
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun, glue:GetJobRuns, glue:BatchStopJobRun]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/retail-seed'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/curate-orders'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/curate-inventory'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/build-demand-features'
+              - Effect: Allow
+                Action: [sagemaker:CreateTrainingJob, sagemaker:DescribeTrainingJob, sagemaker:StopTrainingJob, sagemaker:CreateModel, sagemaker:AddTags]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/demand-forecast-train-*'
+                  - !Sub 'arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:model/demand-forecast-*'
+              - Effect: Allow
+                Action: [iam:PassRole]
+                Resource: !GetAtt SageMakerRole.Arn
+                Condition: {StringEquals: {'iam:PassedToService': sagemaker.amazonaws.com}}
+              - Effect: Allow
+                Action: [events:PutTargets, events:PutRule, events:DescribeRule]
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForSageMakerTrainingJobsRule'
+
+  WalkthroughStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    DependsOn: JobScript
+    Properties:
+      StateMachineName: retail-lineage-walkthrough
+      RoleArn: !GetAtt WalkthroughRole.Arn
+      DefinitionSubstitutions:
+        Bucket: !Ref DataBucket
+        SageMakerRoleArn: !GetAtt SageMakerRole.Arn
+        Image: !Sub
+          - '${Account}.dkr.ecr.${AWS::Region}.amazonaws.com/sagemaker-xgboost:1.7-1'
+          - Account: !FindInMap [XGBoostImageRegistry, !Ref 'AWS::Region', Account]
+      Definition:
+        Comment: Runs the walkthrough of the lineage blog post in story order.
+        QueryLanguage: JSONata
+        StartAt: Defaults
+        States:
+          Defaults:
+            Type: Pass
+            Comment: Model versions; pass firstVersion and secondVersion in the execution input to run the walkthrough again.
+            Assign:
+              v1: "{% $exists($states.input.firstVersion) ? $states.input.firstVersion : 'v11' %}"
+              v2: "{% $exists($states.input.secondVersion) ? $states.input.secondVersion : 'v12' %}"
+            Next: RunRetailSeed
+          RunRetailSeed:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: retail-seed}
+            Next: RunCurateOrders
+          RunCurateOrders:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: curate-orders}
+            Next: RunCurateInventory
+          RunCurateInventory:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: curate-inventory, Arguments: {'--inv_version': original}}
+            Next: RunBuildFeatures
+          RunBuildFeatures:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: build-demand-features}
+            Next: TrainFirstModel
+          TrainFirstModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createTrainingJob.sync
+            Arguments:
+              TrainingJobName: "{% 'demand-forecast-train-' & $v1 %}"
+              RoleArn: ${SageMakerRoleArn}
+              AlgorithmSpecification:
+                TrainingImage: ${Image}
+                TrainingInputMode: File
+              HyperParameters: {objective: 'reg:squarederror', num_round: '20'}
+              InputDataConfig:
+                - ChannelName: train
+                  ContentType: text/csv
+                  DataSource:
+                    S3DataSource:
+                      S3DataType: S3Prefix
+                      S3Uri: 's3://${Bucket}/retail_ml/demand_features/'
+                      S3DataDistributionType: FullyReplicated
+              OutputDataConfig:
+                S3OutputPath: 's3://${Bucket}/model-artifacts/'
+              ResourceConfig: {InstanceType: ml.m5.large, InstanceCount: 1, VolumeSizeInGB: 5}
+              StoppingCondition: {MaxRuntimeInSeconds: 900}
+            Assign:
+              artifact: "{% $states.result.ModelArtifacts.S3ModelArtifacts %}"
+            Next: CreateFirstModel
+          CreateFirstModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createModel
+            Arguments:
+              ModelName: "{% 'demand-forecast-' & $v1 %}"
+              ExecutionRoleArn: ${SageMakerRoleArn}
+              PrimaryContainer:
+                Image: ${Image}
+                ModelDataUrl: "{% $artifact %}"
+            Next: EditCurateInventory
+          EditCurateInventory:
+            Type: Task
+            Comment: Simulates last week's edit, which drops in_transit_qty from available_qty.
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: curate-inventory, Arguments: {'--inv_version': edited}}
+            Next: RerunBuildFeatures
+          RerunBuildFeatures:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: build-demand-features}
+            Next: TrainSecondModel
+          TrainSecondModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createTrainingJob.sync
+            Arguments:
+              TrainingJobName: "{% 'demand-forecast-train-' & $v2 %}"
+              RoleArn: ${SageMakerRoleArn}
+              AlgorithmSpecification:
+                TrainingImage: ${Image}
+                TrainingInputMode: File
+              HyperParameters: {objective: 'reg:squarederror', num_round: '20'}
+              InputDataConfig:
+                - ChannelName: train
+                  ContentType: text/csv
+                  DataSource:
+                    S3DataSource:
+                      S3DataType: S3Prefix
+                      S3Uri: 's3://${Bucket}/retail_ml/demand_features/'
+                      S3DataDistributionType: FullyReplicated
+              OutputDataConfig:
+                S3OutputPath: 's3://${Bucket}/model-artifacts/'
+              ResourceConfig: {InstanceType: ml.m5.large, InstanceCount: 1, VolumeSizeInGB: 5}
+              StoppingCondition: {MaxRuntimeInSeconds: 900}
+            Assign:
+              artifact: "{% $states.result.ModelArtifacts.S3ModelArtifacts %}"
+            Next: CreateSecondModel
+          CreateSecondModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createModel
+            Arguments:
+              ModelName: "{% 'demand-forecast-' & $v2 %}"
+              ExecutionRoleArn: ${SageMakerRoleArn}
+              PrimaryContainer:
+                Image: ${Image}
+                ModelDataUrl: "{% $artifact %}"
+            End: true
+
+Outputs:
+  BucketName:
+    Value: !Ref DataBucket
+  GlueRoleArn:
+    Value: !GetAtt GlueRole.Arn
+  SageMakerRoleArn:
+    Value: !GetAtt SageMakerRole.Arn
+  StateMachineArn:
+    Value: !Ref WalkthroughStateMachine
+  ContextIngestionRoleArn:
+    Value: !GetAtt ContextIngestionRole.Arn
+  AgentContextId:
+    Value: !GetAtt AgentContext.AgentContextId
+  McpServerUrl:
+    Description: Hosted MCP endpoint for AWS Context in this Region. Pass the agent context ID in each tool call.
+    Value: !Sub 'https://context-mcp.${AWS::Region}.api.aws/mcp'
