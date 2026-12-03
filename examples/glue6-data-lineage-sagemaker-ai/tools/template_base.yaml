@@ -16,6 +16,11 @@ Parameters:
 
 
 Mappings:
+  # AWS-owned Amazon ECR registries that host the SageMaker AI built-in XGBoost image (sagemaker-xgboost:1.7-1).
+  # These are AWS service accounts, not your account. They are the values that the SageMaker Python SDK returns for
+  # image_uris.retrieve("xgboost", region, "1.7-1"):
+  # https://docs.aws.amazon.com/sagemaker/latest/dg/xgboost-how-to-use.html
+  # https://github.com/aws/sagemaker-python-sdk/blob/master/sagemaker-core/src/sagemaker/core/image_uri_config/xgboost.json
   XGBoostImageRegistry:
     us-east-1: {Account: '683313688378'}
     us-west-2: {Account: '246618743249'}
