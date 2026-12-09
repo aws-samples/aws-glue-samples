@@ -7,7 +7,7 @@ Following examples are based on native connectors.
 ### Apache Hudi
  - [Hudi DataFrame example](native_hudi_dataframe.ipynb)
  - [Hudi Spark SQL example](native_hudi_sql.ipynb)
- - [Hudi to Redshift incremental load](hudi2redshift-incremental-load.ipynba)
+ - [Hudi to Redshift incremental load](hudi2redshift-incremental-load.ipynb)
 
 ### Delta Lake
  - [Delta Lake DataFrame example](native_delta_dataframe.ipynb)
