@@ -1,0 +1,699 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Sample resources for the AWS Glue Data Catalog lineage blog post: an S3 bucket, IAM roles, three Data Catalog
+  databases, four AWS Glue 6.1 jobs, and the AWS Step Functions state machine retail-lineage-walkthrough. Start the
+  state machine after the stack is created. It runs the pipeline, trains demand-forecast-v11,
+  applies the edit to curate-inventory, reruns the pipeline, and trains demand-forecast-v12.
+
+Parameters:
+  GlueVersion:
+    Type: String
+    Default: '6.1'
+    Description: AWS Glue version for the jobs. Lineage capture needs 6.1 or later.
+
+
+Mappings:
+  # AWS-owned Amazon ECR registries that host the SageMaker AI built-in XGBoost image (sagemaker-xgboost:1.7-1).
+  # These are AWS service accounts, not your account. They are the values that the SageMaker Python SDK returns for
+  # image_uris.retrieve("xgboost", region, "1.7-1"):
+  # https://docs.aws.amazon.com/sagemaker/latest/dg/xgboost-how-to-use.html
+  # https://github.com/aws/sagemaker-python-sdk/blob/master/sagemaker-core/src/sagemaker/core/image_uri_config/xgboost.json
+  XGBoostImageRegistry:
+    us-east-1: {Account: '683313688378'}
+    us-west-2: {Account: '246618743249'}
+    eu-west-1: {Account: '141502667606'}
+
+Resources:
+  # Server access logging is off on purpose: the bucket holds synthetic sample data that readers delete after the
+  # walkthrough, and a log bucket in the same stack keeps receiving late logs, so the stack delete would fail.
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      guard:
+        SuppressedRules: [S3_BUCKET_LOGGING_ENABLED]
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Short-lived sample bucket with synthetic data; access logging is left off to keep cleanup to one bucket.
+    Properties:
+      BucketName: !Sub retail-lineage-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration:
+        Status: Enabled
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': false}}
+
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailGlueLineageRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: glue.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: retail-lineage-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+              - Effect: Allow
+                Action: [glue:PostLineageEvent]
+                Resource: '*'
+
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailSageMakerRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sagemaker.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: retail-sagemaker
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:GetDownloadUrlForLayer, ecr:BatchGetImage]
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*'
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricData]
+                Resource: '*'
+
+  RawDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: retail_raw, LocationUri: !Sub 's3://${DataBucket}/retail_raw/'}
+  CuratedDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: retail_curated, LocationUri: !Sub 's3://${DataBucket}/retail_curated/'}
+  MlDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: retail_ml, LocationUri: !Sub 's3://${DataBucket}/retail_ml/'}
+
+  SeedJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: retail-seed
+      Description: Generates the sample raw tables retail_raw.orders, inventory, and promotions.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': seed
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+  CurateOrdersJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: curate-orders
+      Description: Joins orders and promotions into retail_curated.orders_curated.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': curate_orders
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+  CurateInventoryJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: curate-inventory
+      Description: Computes available_qty into retail_curated.inventory_curated. --inv_version edited simulates the change in the post.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': curate_inventory
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+        '--inv_version': original
+  BuildFeaturesJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: build-demand-features
+      Description: Joins the curated tables into the feature table retail_ml.demand_features.
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 20
+      Command: {Name: glueetl, PythonVersion: '3', ScriptLocation: !Sub 's3://${DataBucket}/scripts/retail_job.py'}
+      DefaultArguments:
+        '--step': build_features
+        '--base_path': !Sub 's3://${DataBucket}'
+        '--enable-glue-datacatalog': 'true'
+
+  ContextIngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailContextIngestionRole-${AWS::Region}
+      Description: AWS Glue assumes this role to send the Data Catalog metadata to the AWS Context agent context.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGlueToAssumeRole
+            Effect: Allow
+            Principal: {Service: glue.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnLike:
+                'aws:SourceArn':
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog/*'
+      Policies:
+        - PolicyName: send-catalog-metadata-to-context
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: IngestFromGlueDataCatalog
+                Effect: Allow
+                Action: context:IngestAgentContext
+                Resource: '*'
+                Condition:
+                  ArnLike:
+                    'context:SourceArn':
+                      - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                      - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog/*'
+                  StringEquals: {'aws:ResourceAccount': '${aws:PrincipalAccount}'}
+              - Sid: SendGlueMetadata
+                Effect: Allow
+                Action: glue:SendMetadata
+                Resource: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+
+  JobScriptWriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: write-job-script
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion]
+                Resource: !Sub '${DataBucket.Arn}/scripts/*'
+              - Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt DataBucket.Arn
+                Condition: {StringLike: {'s3:prefix': 'scripts/*'}}
+
+  JobScriptWriter:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Writes the AWS Glue job script to the bucket when the stack is created and removes all its versions when the stack is deleted.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt JobScriptWriterRole.Arn
+      Code:
+        ZipFile: |
+          import json, urllib.request, boto3
+          s3 = boto3.client("s3")
+          def send(event, context, status, reason=""):
+              body = json.dumps({"Status": status, "Reason": reason or f"See CloudWatch Logs: {context.log_stream_name}",
+                                 "PhysicalResourceId": event.get("PhysicalResourceId") or "job-script",
+                                 "StackId": event["StackId"], "RequestId": event["RequestId"],
+                                 "LogicalResourceId": event["LogicalResourceId"], "Data": {}}).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req, timeout=30)
+          def handler(event, context):
+              status, reason = "SUCCESS", ""
+              props = event.get("ResourceProperties", {})
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      s3.put_object(Bucket=props["Bucket"], Key=props["Key"], Body=props["Script"].encode("utf-8"))
+                  elif event["RequestType"] == "Delete":
+                      # The bucket is versioned, so remove every version and delete marker of the script.
+                      # A plain delete would leave a delete marker and the stack could not delete the bucket.
+                      r = s3.list_object_versions(Bucket=props["Bucket"], Prefix=props["Key"])
+                      for v in r.get("Versions", []) + r.get("DeleteMarkers", []):
+                          if v["Key"] == props["Key"]:
+                              s3.delete_object(Bucket=props["Bucket"], Key=v["Key"], VersionId=v["VersionId"])
+              except Exception as e:
+                  print(e)
+                  if event["RequestType"] != "Delete":
+                      status, reason = "FAILED", str(e)[:250]
+              send(event, context, status, reason)
+
+  JobScript:
+    Type: Custom::JobScript
+    Properties:
+      ServiceToken: !GetAtt JobScriptWriter.Arn
+      Bucket: !Ref DataBucket
+      Key: scripts/retail_job.py
+      Script: |
+        # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        # SPDX-License-Identifier: MIT-0
+
+        """Sample pipeline for the AWS Glue Data Catalog lineage blog post (AWS Glue 6.1).
+        One script; the Glue job argument --step selects what it does.
+          seed             : generate retail_raw.orders / inventory / promotions
+          curate_orders    : orders JOIN promotions                 -> retail_curated.orders_curated
+          curate_inventory : inventory (Spark SQL)                  -> retail_curated.inventory_curated
+                             --inv_version original | edited  (edited drops in_transit_qty from available_qty)
+          build_features   : orders_curated JOIN inventory_curated  -> retail_ml.demand_features
+        """
+        import sys
+        from awsglue.context import GlueContext
+        from awsglue.utils import getResolvedOptions
+        from pyspark.context import SparkContext
+        from pyspark.sql import functions as F
+
+        args = getResolvedOptions(sys.argv, ["step", "base_path"])
+        inv_version = sys.argv[sys.argv.index("--inv_version") + 1] if "--inv_version" in sys.argv else "original"
+        glueContext = GlueContext(SparkContext.getOrCreate())
+        spark = glueContext.spark_session
+        spark.sparkContext._jsc.hadoopConfiguration().set("mapreduce.fileoutputcommitter.marksuccessfuljobs", "false")
+        BASE = args["base_path"].rstrip("/")
+
+
+        def write(df, db, table):
+            (df.write.mode("overwrite").format("parquet").option("path", f"{BASE}/{db}/{table}/").saveAsTable(f"{db}.{table}"))
+            print(f"wrote {db}.{table}: {spark.table(f'{db}.{table}').count()} rows")
+
+
+        step = args["step"]
+        if step == "seed":
+            orders = (spark.range(0, 200000)
+                      .withColumn("order_id", F.col("id"))
+                      .withColumn("sku", F.concat(F.lit("SKU-"), (F.col("id") % 50).cast("string")))
+                      .withColumn("customer_id", (F.col("id") % 5000).cast("int"))
+                      .withColumn("qty", (F.col("id") % 5 + 1).cast("int"))
+                      .withColumn("discount", F.format_string("%.2f", (F.col("id") % 4) * 0.05))   # STRING on purpose
+                      .withColumn("order_date", F.date_sub(F.current_date(), (F.col("id") % 30).cast("int")))
+                      .drop("id"))
+            inventory = (spark.range(0, 50 * 5 * 30)
+                         .withColumn("sku", F.concat(F.lit("SKU-"), (F.col("id") % 50).cast("string")))
+                         .withColumn("warehouse_id", F.concat(F.lit("WH-"), ((F.col("id") / 50) % 5).cast("int").cast("string")))
+                         .withColumn("snapshot_date", F.date_sub(F.current_date(), (F.col("id") % 30).cast("int")))
+                         .withColumn("on_hand_qty", (F.col("id") * 7 % 400 + 20).cast("int"))
+                         .withColumn("in_transit_qty", (F.col("id") * 13 % 250).cast("int"))
+                         .drop("id"))
+            promotions = (spark.range(0, 100)
+                          .withColumn("promo_id", F.col("id").cast("int"))
+                          .withColumn("sku", F.concat(F.lit("SKU-"), (F.col("id") % 50).cast("string")))
+                          .withColumn("promo_type", F.when(F.col("id") % 2 == 0, "BOGO").otherwise("PCT_OFF"))
+                          .drop("id"))
+            write(orders, "retail_raw", "orders")
+            write(inventory, "retail_raw", "inventory")
+            write(promotions, "retail_raw", "promotions")
+        elif step == "curate_orders":
+            o = spark.table("retail_raw.orders")
+            p = spark.table("retail_raw.promotions").select("sku", "promo_type").dropDuplicates(["sku"])
+            write(o.join(p, "sku", "left").withColumn("discount", F.col("discount")), "retail_curated", "orders_curated")
+        elif step == "curate_inventory":
+            # Spark SQL read and DataFrame write, so the job records both table-level and column-level lineage.
+            spark.table("retail_raw.inventory").createOrReplaceTempView("inventory")
+            expr = "on_hand_qty + in_transit_qty" if inv_version == "original" else "on_hand_qty"
+            curated = spark.sql(f"SELECT sku, warehouse_id, snapshot_date, {expr} AS available_qty FROM inventory")
+            write(curated, "retail_curated", "inventory_curated")
+        elif step == "build_features":
+            o = spark.table("retail_curated.orders_curated")
+            i = spark.table("retail_curated.inventory_curated")
+            od = (o.groupBy("sku", "order_date").agg(F.sum("qty").alias("units_sold"),
+                  F.avg(F.col("discount").cast("double")).alias("avg_discount")))
+            iv = (i.groupBy("sku", F.col("snapshot_date").alias("order_date")).agg(F.sum("available_qty").alias("available_qty")))
+            feats = (od.join(iv, ["sku", "order_date"], "left")
+                     .withColumn("stock_cover_days", F.col("available_qty") / F.greatest(F.col("units_sold"), F.lit(1)))
+                     .select(F.col("units_sold").cast("double").alias("units_sold"), "avg_discount", "stock_cover_days")
+                     .fillna(0.0))
+            # CSV without header, label first, so the table location can be a SageMaker XGBoost training channel
+            (feats.write.mode("overwrite").format("csv").option("header", "false")
+                  .option("path", f"{BASE}/retail_ml/demand_features/").saveAsTable("retail_ml.demand_features"))
+            # Spark registers a CSV table in a Spark-only form (a single column named col). Record the real columns and a
+            # standard CSV format in the Data Catalog, so other engines, AWS Context, and agents see the schema.
+            import boto3
+            glue = boto3.client("glue")
+            t = glue.get_table(DatabaseName="retail_ml", Name="demand_features")["Table"]
+            sd = t["StorageDescriptor"]
+            sd["Columns"] = [{"Name": f.name, "Type": "double"} for f in feats.schema.fields]
+            sd["InputFormat"] = "org.apache.hadoop.mapred.TextInputFormat"
+            sd["OutputFormat"] = "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
+            sd["SerdeInfo"] = {"SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                               "Parameters": {"field.delim": ","}}
+            keep = ("Name", "Description", "Owner", "Retention", "PartitionKeys", "TableType", "Parameters")
+            table_input = {k: v for k, v in t.items() if k in keep}
+            table_input["StorageDescriptor"] = sd
+            table_input.setdefault("Parameters", {})["classification"] = "csv"
+            glue.update_table(DatabaseName="retail_ml", TableInput=table_input)
+            print("wrote retail_ml.demand_features")
+        else:
+            raise ValueError(step)
+
+  ContextSetupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: set-up-aws-context
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [context:CreateConnection, context:GetConnection, context:DeleteConnection, context:PassConnection,
+                         context:CreateAgentContext, context:GetAgentContext, context:DeleteAgentContext, context:GetOntology]
+                Resource: '*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt ContextIngestionRole.Arn
+                Condition: {StringEquals: {'iam:PassedToService': glue.amazonaws.com}}
+              - Effect: Allow
+                Action: [glue:GetCatalog, glue:GetDatabase, glue:GetDatabases,
+                         glue:GetDataCatalogExportConfiguration, glue:PutDataCatalogExportConfiguration]
+                Resource: '*'
+              # Glue creates and configures the aws-catalog table bucket with the caller's credentials when the
+              # lineage export is turned on. These are the S3 Tables actions that PutDataCatalogExportConfiguration needs:
+              # https://docs.aws.amazon.com/glue/latest/dg/catalog-lineage-system-table-enable.html
+              - Effect: Allow
+                Action: [s3tables:CreateTableBucket, s3tables:GetTableBucket, s3tables:CreateTable,
+                         s3tables:PutTableBucketEncryption, s3tables:PutTableBucketPolicy]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/aws-catalog'
+                  - !Sub 'arn:${AWS::Partition}:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/aws-catalog/*'
+
+  ContextSetup:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: >
+        Turns on the lineage export and creates the AWS Context connection and agent context for the retail databases.
+        Installs the current boto3 at run time because the one in the Lambda runtime predates AWS Context.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 900
+      MemorySize: 1024
+      Role: !GetAtt ContextSetupRole.Arn
+      Code:
+        ZipFile: |
+          # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+          # SPDX-License-Identifier: MIT-0
+
+          import json, os, subprocess, sys, time, urllib.request
+          def send(ev, ctx, ok, data=None, reason="", pid=None):
+              b = json.dumps({"Status": "SUCCESS" if ok else "FAILED", "Reason": reason[:250] or ctx.log_stream_name,
+                              "PhysicalResourceId": pid or ev.get("PhysicalResourceId") or "context", "StackId": ev["StackId"],
+                              "RequestId": ev["RequestId"], "LogicalResourceId": ev["LogicalResourceId"], "Data": data or {}}).encode()
+              urllib.request.urlopen(urllib.request.Request(ev["ResponseURL"], data=b, method="PUT",
+                                     headers={"Content-Type": "", "Content-Length": str(len(b))}), timeout=30)
+          def sdk():
+              # The boto3 in the Lambda runtime predates AWS Context; install the current release.
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "-t", "/tmp/py", "boto3"], check=True)
+              sys.path.insert(0, "/tmp/py")
+              import boto3
+              return boto3
+          def wait(fn, done, tries=60):
+              for _ in range(tries):
+                  try:
+                      if done(fn()): return
+                  except Exception as e:
+                      if "NotFound" in type(e).__name__ and done(None): return
+                  time.sleep(10)
+          def handler(ev, ctx):
+              p, pid = ev["ResourceProperties"], ev.get("PhysicalResourceId")
+              try:
+                  b3 = sdk(); cx, gl = b3.client("context"), b3.client("glue")
+                  if ev["RequestType"] == "Create":
+                      gl.put_data_catalog_export_configuration(Lineage={"S3TablesExport": "ENABLED"},
+                          S3TablesConfiguration={"EncryptionConfiguration": {"SseAlgorithm": "AES256"}})
+                      sel = [{"path": [{"level": "glueService", "id": "GLUE"}, {"level": "glueDatabase", "id": d}]} for d in p["Databases"]]
+                      sel.append({"path": [{"level": "glueService", "id": "SAGEMAKER_AI"}]})
+                      c = cx.create_connection(name=p["Name"], dataSource={"type": "GLUE_DATA_CATALOG", "location": {"arn": p["CatalogArn"]}},
+                                               scope={"selectors": sel}, ingestionConfig={"roleArn": p["IngestionRoleArn"]})
+                      a = cx.create_agent_context(name=p["Name"], description=p["Description"], connectionMappings=[{
+                          "connectionId": c["id"], "type": "GLUE_DATA_CATALOG", "ontologyMappings": [{"ontologyId": p["OntologyArn"]}]}])
+                      wait(lambda: cx.get_agent_context(agentContextId=a["id"])["status"], lambda s: s == "ACTIVE")
+                      g = cx.get_agent_context(agentContextId=a["id"])
+                      send(ev, ctx, True, {"AgentContextId": a["id"], "ConnectionId": c["id"], "McpServerUrl": g.get("mcpServerUrl", "")},
+                           pid=a["id"] + "|" + c["id"])
+                  elif ev["RequestType"] == "Delete" and "|" in (pid or ""):
+                      ac, cn = pid.split("|")
+                      try: cx.delete_agent_context(agentContextId=ac)
+                      except Exception as e: print(e)
+                      wait(lambda: cx.get_agent_context(agentContextId=ac), lambda s: s is None, 30)
+                      try: cx.delete_connection(connectionId=cn)
+                      except Exception as e: print(e)
+                      try: gl.put_data_catalog_export_configuration(Lineage={"S3TablesExport": "DISABLED"})
+                      except Exception as e: print(e)
+                      send(ev, ctx, True)
+                  else:
+                      send(ev, ctx, True)
+              except Exception as e:
+                  print(e)
+                  send(ev, ctx, ev["RequestType"] == "Delete", reason=str(e))
+
+  AgentContext:
+    Type: Custom::AgentContext
+    Properties:
+      ServiceToken: !GetAtt ContextSetup.Arn
+      Name: retail-lineage
+      Description: Retail demand forecasting data, its AWS Glue Data Catalog metadata, and its data lineage.
+      Databases: [!Ref RawDatabase, !Ref CuratedDatabase, !Ref MlDatabase]
+      CatalogArn: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+      IngestionRoleArn: !GetAtt ContextIngestionRole.Arn
+      OntologyArn: !Sub 'arn:${AWS::Partition}:context:${AWS::Region}::ontology/data'
+
+  WalkthroughRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub RetailLineageWalkthroughRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: retail-lineage-walkthrough
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun, glue:GetJobRuns, glue:BatchStopJobRun]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/retail-seed'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/curate-orders'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/curate-inventory'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/build-demand-features'
+              - Effect: Allow
+                Action: [sagemaker:CreateTrainingJob, sagemaker:DescribeTrainingJob, sagemaker:StopTrainingJob, sagemaker:CreateModel, sagemaker:AddTags]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/demand-forecast-train-*'
+                  - !Sub 'arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:model/demand-forecast-*'
+              - Effect: Allow
+                Action: [iam:PassRole]
+                Resource: !GetAtt SageMakerRole.Arn
+                Condition: {StringEquals: {'iam:PassedToService': sagemaker.amazonaws.com}}
+              - Effect: Allow
+                Action: [events:PutTargets, events:PutRule, events:DescribeRule]
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForSageMakerTrainingJobsRule'
+
+  WalkthroughStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    DependsOn: JobScript
+    Properties:
+      StateMachineName: retail-lineage-walkthrough
+      RoleArn: !GetAtt WalkthroughRole.Arn
+      DefinitionSubstitutions:
+        Bucket: !Ref DataBucket
+        SageMakerRoleArn: !GetAtt SageMakerRole.Arn
+        Image: !Sub
+          - '${Account}.dkr.ecr.${AWS::Region}.amazonaws.com/sagemaker-xgboost:1.7-1'
+          - Account: !FindInMap [XGBoostImageRegistry, !Ref 'AWS::Region', Account]
+      Definition:
+        Comment: Runs the walkthrough of the lineage blog post in story order.
+        QueryLanguage: JSONata
+        StartAt: Defaults
+        States:
+          Defaults:
+            Type: Pass
+            Comment: Model versions; pass firstVersion and secondVersion in the execution input to run the walkthrough again.
+            Assign:
+              v1: "{% $exists($states.input.firstVersion) ? $states.input.firstVersion : 'v11' %}"
+              v2: "{% $exists($states.input.secondVersion) ? $states.input.secondVersion : 'v12' %}"
+            Next: RunRetailSeed
+          RunRetailSeed:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: retail-seed}
+            Next: RunCurateOrders
+          RunCurateOrders:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: curate-orders}
+            Next: RunCurateInventory
+          RunCurateInventory:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: curate-inventory, Arguments: {'--inv_version': original}}
+            Next: RunBuildFeatures
+          RunBuildFeatures:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: build-demand-features}
+            Next: TrainFirstModel
+          TrainFirstModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createTrainingJob.sync
+            Arguments:
+              TrainingJobName: "{% 'demand-forecast-train-' & $v1 %}"
+              RoleArn: ${SageMakerRoleArn}
+              AlgorithmSpecification:
+                TrainingImage: ${Image}
+                TrainingInputMode: File
+              HyperParameters: {objective: 'reg:squarederror', num_round: '20'}
+              InputDataConfig:
+                - ChannelName: train
+                  ContentType: text/csv
+                  DataSource:
+                    S3DataSource:
+                      S3DataType: S3Prefix
+                      S3Uri: 's3://${Bucket}/retail_ml/demand_features/'
+                      S3DataDistributionType: FullyReplicated
+              OutputDataConfig:
+                S3OutputPath: 's3://${Bucket}/model-artifacts/'
+              ResourceConfig: {InstanceType: ml.m5.large, InstanceCount: 1, VolumeSizeInGB: 5}
+              StoppingCondition: {MaxRuntimeInSeconds: 900}
+            Assign:
+              artifact: "{% $states.result.ModelArtifacts.S3ModelArtifacts %}"
+            Next: CreateFirstModel
+          CreateFirstModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createModel
+            Arguments:
+              ModelName: "{% 'demand-forecast-' & $v1 %}"
+              ExecutionRoleArn: ${SageMakerRoleArn}
+              PrimaryContainer:
+                Image: ${Image}
+                ModelDataUrl: "{% $artifact %}"
+            Next: EditCurateInventory
+          EditCurateInventory:
+            Type: Task
+            Comment: Simulates last week's edit, which drops in_transit_qty from available_qty.
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: curate-inventory, Arguments: {'--inv_version': edited}}
+            Next: RerunBuildFeatures
+          RerunBuildFeatures:
+            Type: Task
+            Resource: arn:aws:states:::glue:startJobRun.sync
+            Arguments: {JobName: build-demand-features}
+            Next: TrainSecondModel
+          TrainSecondModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createTrainingJob.sync
+            Arguments:
+              TrainingJobName: "{% 'demand-forecast-train-' & $v2 %}"
+              RoleArn: ${SageMakerRoleArn}
+              AlgorithmSpecification:
+                TrainingImage: ${Image}
+                TrainingInputMode: File
+              HyperParameters: {objective: 'reg:squarederror', num_round: '20'}
+              InputDataConfig:
+                - ChannelName: train
+                  ContentType: text/csv
+                  DataSource:
+                    S3DataSource:
+                      S3DataType: S3Prefix
+                      S3Uri: 's3://${Bucket}/retail_ml/demand_features/'
+                      S3DataDistributionType: FullyReplicated
+              OutputDataConfig:
+                S3OutputPath: 's3://${Bucket}/model-artifacts/'
+              ResourceConfig: {InstanceType: ml.m5.large, InstanceCount: 1, VolumeSizeInGB: 5}
+              StoppingCondition: {MaxRuntimeInSeconds: 900}
+            Assign:
+              artifact: "{% $states.result.ModelArtifacts.S3ModelArtifacts %}"
+            Next: CreateSecondModel
+          CreateSecondModel:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createModel
+            Arguments:
+              ModelName: "{% 'demand-forecast-' & $v2 %}"
+              ExecutionRoleArn: ${SageMakerRoleArn}
+              PrimaryContainer:
+                Image: ${Image}
+                ModelDataUrl: "{% $artifact %}"
+            End: true
+
+Outputs:
+  BucketName:
+    Value: !Ref DataBucket
+  GlueRoleArn:
+    Value: !GetAtt GlueRole.Arn
+  SageMakerRoleArn:
+    Value: !GetAtt SageMakerRole.Arn
+  StateMachineArn:
+    Value: !Ref WalkthroughStateMachine
+  ContextIngestionRoleArn:
+    Value: !GetAtt ContextIngestionRole.Arn
+  AgentContextId:
+    Value: !GetAtt AgentContext.AgentContextId
+  McpServerUrl:
+    Description: Hosted MCP endpoint for AWS Context in this Region. Pass the agent context ID in each tool call.
+    Value: !Sub 'https://context-mcp.${AWS::Region}.api.aws/mcp'
