@@ -27,8 +27,17 @@ Mappings:
     eu-west-1: {Account: '141502667606'}
 
 Resources:
+  # Server access logging is off on purpose: the bucket holds synthetic sample data that readers delete after the
+  # walkthrough, and a log bucket in the same stack keeps receiving late logs, so the stack delete would fail.
   DataBucket:
     Type: AWS::S3::Bucket
+    Metadata:
+      guard:
+        SuppressedRules: [S3_BUCKET_LOGGING_ENABLED]
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Short-lived sample bucket with synthetic data; access logging is left off to keep cleanup to one bucket.
     Properties:
       BucketName: !Sub retail-lineage-${AWS::AccountId}-${AWS::Region}
       PublicAccessBlockConfiguration:
@@ -39,6 +48,8 @@ Resources:
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration:
+        Status: Enabled
 
   DataBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -52,7 +63,7 @@ Resources:
             Principal: '*'
             Action: 's3:*'
             Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
-            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+            Condition: {Bool: {'aws:SecureTransport': false}}
 
   GlueRole:
     Type: AWS::IAM::Role
@@ -241,13 +252,17 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: [s3:PutObject, s3:DeleteObject]
+                Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion]
                 Resource: !Sub '${DataBucket.Arn}/scripts/*'
+              - Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt DataBucket.Arn
+                Condition: {StringLike: {'s3:prefix': 'scripts/*'}}
 
   JobScriptWriter:
     Type: AWS::Lambda::Function
     Properties:
-      Description: Writes the AWS Glue job script to the bucket when the stack is created and removes it when the stack is deleted.
+      Description: Writes the AWS Glue job script to the bucket when the stack is created and removes all its versions when the stack is deleted.
       Runtime: python3.12
       Handler: index.handler
       Timeout: 60
@@ -271,7 +286,12 @@ Resources:
                   if event["RequestType"] in ("Create", "Update"):
                       s3.put_object(Bucket=props["Bucket"], Key=props["Key"], Body=props["Script"].encode("utf-8"))
                   elif event["RequestType"] == "Delete":
-                      s3.delete_object(Bucket=props["Bucket"], Key=props["Key"])
+                      # The bucket is versioned, so remove every version and delete marker of the script.
+                      # A plain delete would leave a delete marker and the stack could not delete the bucket.
+                      r = s3.list_object_versions(Bucket=props["Bucket"], Prefix=props["Key"])
+                      for v in r.get("Versions", []) + r.get("DeleteMarkers", []):
+                          if v["Key"] == props["Key"]:
+                              s3.delete_object(Bucket=props["Bucket"], Key=v["Key"], VersionId=v["VersionId"])
               except Exception as e:
                   print(e)
                   if event["RequestType"] != "Delete":
@@ -410,8 +430,12 @@ Resources:
                 Action: [glue:GetCatalog, glue:GetDatabase, glue:GetDatabases,
                          glue:GetDataCatalogExportConfiguration, glue:PutDataCatalogExportConfiguration]
                 Resource: '*'
+              # Glue creates and configures the aws-catalog table bucket with the caller's credentials when the
+              # lineage export is turned on. These are the S3 Tables actions that PutDataCatalogExportConfiguration needs:
+              # https://docs.aws.amazon.com/glue/latest/dg/catalog-lineage-system-table-enable.html
               - Effect: Allow
-                Action: 's3tables:*'
+                Action: [s3tables:CreateTableBucket, s3tables:GetTableBucket, s3tables:CreateTable,
+                         s3tables:PutTableBucketEncryption, s3tables:PutTableBucketPolicy]
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/aws-catalog'
                   - !Sub 'arn:${AWS::Partition}:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/aws-catalog/*'

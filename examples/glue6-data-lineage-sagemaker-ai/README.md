@@ -24,6 +24,7 @@ The state machine creates the tables, two SageMaker AI training jobs (`demand-fo
 - An AWS account in US East (N. Virginia), US West (Oregon), or Europe (Ireland), the Regions where AWS Context is available.
 - AWS Glue auto-discovery turned on for the account (`aws glue get-catalog-discovery` returns `OPTED_IN`). AWS Glue sends metadata to AWS Context only when it is on.
 - Permissions to create the resources above, including IAM roles.
+- To run the Athena queries on the lineage table: the Amazon S3 Tables integration with AWS analytics services turned on in the Region, which creates the `s3tablescatalog` catalog (without it, Athena returns `CATALOG_NOT_FOUND`), and AWS Lake Formation `SELECT` on the lineage `events` table for the principal that queries. The stack turns on the lineage export but not this integration. See [Integrating Amazon S3 Tables with AWS analytics services](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-aws.html) and [Turning on the lineage system table](https://docs.aws.amazon.com/glue/latest/dg/catalog-lineage-system-table-enable.html#grant-read-access).
 - An account where IAM policies control access to the AWS Glue Data Catalog (the default), and where the Data Catalog is not encrypted with a customer managed AWS KMS key.
 
 ## Deploy and run
@@ -38,7 +39,7 @@ SageMaker AI training job names must be unique and training jobs cannot be delet
 ## Clean up
 
 1. In the SageMaker AI console, delete the models `demand-forecast-v11` and `demand-forecast-v12`.
-2. In the Amazon S3 console, empty the bucket `retail-lineage-<account-id>-<region>`.
+2. In the Amazon S3 console, empty the bucket `retail-lineage-<account-id>-<region>`. The bucket is versioned, and **Empty** deletes all object versions.
 3. In the AWS CloudFormation console, delete the stack. This also deletes the AWS Context agent context and connection and turns off the lineage export.
 
 SageMaker AI training jobs cannot be deleted and cost nothing after they finish. Lineage nodes stay in the lineage graph.
@@ -57,7 +58,7 @@ The AWS Glue job script is `scripts/retail_job.py`, and the AWS Context setup co
 
 ## Security
 
-The IAM roles are scoped to the resources this stack creates where the services support it: the AWS Glue role to the sample bucket, the state machine role to the four AWS Glue jobs and the SageMaker AI resources it creates, and the AWS Context ingestion role to the Data Catalog of the account. Each `iam:PassRole` names one role and the service it is passed to. The bucket blocks public access, encrypts data with SSE-S3, and denies requests that don't use TLS. The stack doesn't use AWS Lake Formation or a customer managed AWS KMS key.
+The IAM roles are scoped to the resources this stack creates where the services support it: the AWS Glue role to the sample bucket, the state machine role to the four AWS Glue jobs and the SageMaker AI resources it creates, and the AWS Context ingestion role to the Data Catalog of the account. Each `iam:PassRole` names one role and the service it is passed to. The bucket blocks public access, encrypts data with SSE-S3, has versioning turned on, and denies requests that don't use TLS. Server access logging is off, because the bucket holds only synthetic sample data that you delete after the walkthrough. The stack doesn't use AWS Lake Formation or a customer managed AWS KMS key.
 
 ## Repository structure
 
